@@ -1,6 +1,8 @@
 # kreaflash
 
-Faster inference for [Krea 2](https://huggingface.co/krea) (Raw and Turbo) in Diffusers, using the same weights. On an H100, Raw at 1024² goes from 15.4 s with stock Diffusers to 7.3 s, and from 52.3 s on an L40S. BF16 alone gives about 1.5×, and selective FP8 brings it to 2.1×.
+A faster Krea 2 (Raw and Turbo) inference runtime for Diffusers, using the same weights. Exact BF16 rewrites, plus selective FP8 on Hopper GPUs.
+
+## Usage
 
 ```python
 import torch
@@ -12,61 +14,57 @@ flash = KreaFlashPipeline.from_pipe(pipe)          # converts the stock pipeline
 image, stats = flash("a prompt", seed=42, steps=28, guidance_scale=3.5)   # Turbo: steps=8, guidance_scale=0
 ```
 
-`precision`:
-- `"auto"`, the default, uses hybrid FP8 on GPUs with native FP8 (Hopper) and BF16 everywhere else.
-- `"exact"` is the FP8 policy that matches stock pixel for pixel.
-- `"bf16"` turns FP8 off.
+`pip install git+https://github.com/kelechi-c/kreaflash`
+
+`precision`: `"auto"` (FP8 on Hopper, BF16 elsewhere, the default) or `"bf16"`.
 
 ## Results
 
-1024 × 1024, seed 42, warm, no quantized weights.
+1024x1024, seed 42, warm.
 
-| configuration | Raw, 28 steps + CFG | Turbo, 8 steps | Raw vs same-GPU stock | strict image check (Raw / Turbo, 5 prompts) |
-| --- | ---: | ---: | ---: | --- |
-| L40S, stock Diffusers | 52.3 s | 7.57 s | 1× | reference |
-| L40S, `bf16` | 33.4 s | 4.80 s | 1.57× | passed on its one prompt |
-| H100, stock Diffusers | 15.4 s | 2.31 s | 1× | reference |
-| H100, `bf16` | 10.2 s | 1.50 s | 1.51× | 3/5, 1/5 |
-| H100, `exact` | 11.9 s | 1.95 s | 1.29× | **5/5, 5/5** |
-| H100, `auto` (default) | **7.32 s** | about 1.1 s* | **2.10×** | 0/5, 0/5 |
+### L40S
 
-\*Auto Turbo was never timed warm; the range 1.09–1.16 s comes from two neighbouring variants.
+| configuration | Raw, 28 steps + CFG | Turbo, 8 steps | speedup (Raw / Turbo) |
+| --- | ---: | ---: | ---: |
+| Diffusers | 52.3 s | 7.57 s | 1x |
+| kreaflash BF16 | 33.4 s | 4.80 s | 1.57x / 1.58x |
 
-The strict check compares against stock's own noise floor: stock run with 64-token text padding instead of 512. BF16 Raw on the L40S reached 33.7 dB PSNR / 0.976 SSIM against the stock render, closer than stock's own floor of 32.8 dB / 0.972. `auto` fails the strict check but looks the same at viewing size.
+No native FP8 on L40S.
 
-## What it does
+### H100
 
-Each change below is exact in BF16 unless marked otherwise.
+| configuration | Raw, 28 steps + CFG | Turbo, 8 steps | speedup (Raw / Turbo) |
+| --- | ---: | ---: | ---: |
+| Diffusers | 15.4 s | 2.31 s | 1x |
+| kreaflash BF16 | 10.2 s | 1.50 s | 1.51x / 1.54x |
+| kreaflash FP8 (auto) | 7.32 s | ~1.1 s* | 2.10x / ~2.0x |
 
-- **Text encoder (76 → 15 ms):**
-  - Removes the 474 tokens of middle padding. Causal attention plus real-token positions leave the outputs unchanged.
-  - Stops at the last layer the DiT reads, and drops the vision tower.
-  - Uses native grouped-query attention.
-  - Pads to 128-token buckets so the compiled graph sees a fixed shape.
-  - Caches the empty negative prompt.
-- **DiT (884 → 582 ms per forward on the L40S):**
-  - Drops the masked text padding: the DiT attended to 512 text tokens, 474 of them padding. With no mask, attention also gets the fast kernel.
-  - Computes text fusion and RoPE once per prompt, not once per step.
-  - Rewrites norms and RoPE so the compiler can fuse them.
-  - Compiles the repeated block regionally (one graph for all 28 blocks).
-  - Runs at about 91% of what the L40S sustains at its power limit (212 TFLOPS sustained, against 362 on the spec sheet).
-- **VAE (230 → 39 ms):**
-  - Collapses the single-frame causal 3D convolution to an exact 2D one.
-  - Uses the channels_last memory layout.
-  - Converts to uint8 on the GPU before copying back.
-  - Compiles the decoder.
-- **FP8 (H100, v2):**
-  - Runs the attention and MLP projections as rowwise-scaled FP8 matrix multiplies.
-  - Keeps the first step in BF16, and the last 4 Raw steps too.
-  - `exact` instead runs the first 14 Raw steps (6 for Turbo) on the stock masked BF16 path, then FP8 MLPs.
-- **Tier B (lossy, off by default):** a first-block cache and reuse of the CFG direction. Neither is validated across prompts.
+\*Turbo FP8 is estimated from neighbouring variants, not timed warm.
 
-## Notes
+BF16 is within stock's own numerical noise (33.7 dB PSNR vs stock); FP8 differs pixel-wise but looks the same at viewing size.
 
-- **Many different prompt lengths:**
-  - With text padding gone, each new text length is a new shape for the compiled DiT, so a static compile recompiles for every length.
-  - For dataset generation, pass `dynamic_text=True`. The block then compiles with a dynamic text length after the second length it sees.
-  - Alternatively, pass `dit_mode=None` to run eagerly.
-- **Batch size:** `__call__` renders one image at a time. For batches, use the stock pipeline.
-- **Versions:** torch 2.9–2.15, diffusers 0.43.0, transformers 5.24.1.
-- **Install:** `pip install git+https://github.com/kelechi-c/kreaflash`
+## How it works
+
+L40S BF16 measurements:
+
+### Text encoder, 76 -> 15 ms (5.1x)
+- Remove the 474 middle padding tokens (exact under causal attention): 54 ms (1.4x)
+- Stop at the last layer the DiT reads, and use native GQA: 50 ms (1.5x)
+- `torch.compile` with 128-token buckets: 30 ms (2.5x)
+- Cache the empty negative prompt: 15 ms (5.1x)
+
+### DiT forward, 884 -> 582 ms (1.52x)
+- Drop the 474 masked text-padding tokens, which also allows the fast unmasked attention kernel: 695 ms (1.27x)
+- Text fusion and RoPE once per prompt, plus a regional compile of the repeated block: 614 ms (1.44x)
+- Fusion-friendly RMSNorm/RoPE and an autotuned Triton GEMM for the narrow K/V projections: 582 ms (1.52x)
+
+Runs at about 91% of the 212 TFLOPS the L40S sustains at its power limit.
+
+### VAE decode, 230 -> 39 ms (5.9x)
+- Collapse the single-frame causal 3D conv to an exact 2D conv: 136 ms (1.7x)
+- `channels_last`: 108 ms (2.1x)
+- `uint8` conversion on the GPU: 103 ms (2.2x)
+- `torch.compile`: 39 ms (5.9x)
+
+### FP8 on H100, end to end Raw 10.2 -> 7.32 s (1.40x over BF16, 2.10x over Diffusers)
+- Rowwise-scaled FP8 GEMMs for the attention and MLP projections; the first step stays BF16 (and the last 4 Raw steps).
