@@ -1,0 +1,12 @@
+# public repo: readme + core runtime only; everything else stays local
+*
+!.gitignore
+!README.md
+!pyproject.toml
+!src/
+!src/kreaflash/
+!src/kreaflash/__init__.py
+!src/kreaflash/pipeline.py
+!src/kreaflash/dit.py
+!src/kreaflash/text_encoder.py
+!src/kreaflash/vae.py

@@ -1,0 +1,13 @@
+[project]
+name = "kreaflash"
+version = "0.1.0"
+description = "Faster Krea 2 inference in Diffusers: exact BF16 rewrites and selective FP8"
+requires-python = ">=3.12"
+dependencies = ["torch>=2.9", "diffusers>=0.43.0", "transformers>=5.24.1", "numpy", "pillow"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
